@@ -1,57 +1,116 @@
 import vertexai
-from vertexai.preview.generative_models import GenerativeModel
-import re # <-- Importa la librería de expresiones regulares
+from vertexai.generative_models import GenerativeModel
+import logging
+import re
 
-vertexai.init(project="cliente-test-prod", location="us-central1")
-model = GenerativeModel("gemini-2.5-flash") # Usar un modelo estable es buena idea
+logger = logging.getLogger(__name__)
 
-def limpiar_sql(texto_gemini: str) -> str:
-   
-    # Busca el contenido dentro de ```sql ... ``` o ``` ... ```
-    match = re.search(r"```(sql)?\s*(.*?)\s*```", texto_gemini, re.DOTALL)
-    if match:
-        # Si encuentra un bloque de código, devuelve el contenido limpio
-        return match.group(2).strip()
-    else:
-        # Si no hay bloque de código, asume que la respuesta ya es SQL puro
-        return texto_gemini.strip()
+class GeminiService:
+    def __init__(self, project_id: str, location: str):
+        self.project_id = project_id
+        self.location = location
+        
+        # Inicializar Vertex AI con la versión actual
+        vertexai.init(project=project_id, location=location)
+        
+        # Usar modelo actualizado (gemini-1.5-flash es más estable)
+        self.model = GenerativeModel("gemini-2.5-flash")
+        logger.info(f"✅ Gemini Service inicializado - Proyecto: {project_id}")
 
-def generar_sql_y_analisis(pregunta_usuario):
-    esquema_tabla = """
-    Tabla: cliente-test-prod.test_bigquery.stg_ventas
-    Columnas:
-    - Marca (STRING)
-    - Articulo (STRING)
-    - Descripcion (STRING)
-    - F_Emision (DATE)
-    - Cant_Vendida (INTEGER)
-    - Importe (NUMERIC)
-    - Impuesto (NUMERIC)
-    - Total (NUMERIC)
-    """
-
-    prompt_sql = f"""
-    Eres un analista de datos experto en SQL para BigQuery.
-    Genera una única consulta SQL basada en el siguiente esquema.
-    Tu respuesta DEBE contener únicamente el código SQL, sin explicaciones ni formato adicional.
-    Esquema:
-    {esquema_tabla}
-    Pregunta del usuario: {pregunta_usuario}
-    SQL:
-    """
-
-    response = model.generate_content(prompt_sql)
-    
-
-    sql_generado = limpiar_sql(response.text)
-
-    def analizar(resultados):
-        # ... (el resto de la función de análisis no cambia)
-        prompt_analisis = f"""
-        Resultados de una consulta SQL: {resultados}
-        Analiza brevemente en español qué significan los resultados, NO UTILICES CARACTERES ESPECIALES O RAROS, SIMPLEMENTE UNA CONCLUSION EN ESPAÑOL.
+    def generar_consulta_sql(self, pregunta_usuario: str) -> str:
         """
-        analisis = model.generate_content(prompt_analisis)
-        return analisis.text
+        Genera una consulta SQL basada en la pregunta del usuario
+        """
+        esquema_tabla = """
+        Tienes una tabla en BigQuery llamada `centhropybi.prediccion_demanda_raw.fct_sales` con las siguientes columnas:
 
-    return {"sql": sql_generado, "analisis": analizar}
+        Marca: STRING (La marca del producto)
+        Articulo: STRING (El nombre del articulo)
+        Descripcion: STRING (La descripción del articulo)
+        F_Emision: DATE (La fecha de emisión de la venta)
+        Cant_Vendida: INTEGER (La cantidad vendida del articulo)
+        Importe: NUMERIC (El importe de la venta antes de impuestos)
+        Impuesto: NUMERIC (El impuesto aplicado a la venta)
+        Total: NUMERIC (El total de la venta, probablemente Importe + Impuesto)
+        """
+
+        prompt = f"""
+        Eres un analista de datos experto en SQL para Google BigQuery.
+        Tu tarea es generar UNA SOLA consulta SQL válida basándote en el siguiente esquema de base de datos y en la pregunta del usuario.
+
+        ESQUEMA DE LA BASE DE DATOS:
+        {esquema_tabla}
+
+        INSTRUCCIONES ESPECÍFICAS:
+
+        - Genera SOLO el código SQL, sin explicaciones antes o después.
+        - Usa las funciones de BigQuery estándar.
+        - USA SIEMPRE el nombre completo de la tabla: `centhropybi.prediccion_demanda_raw.fct_sales`
+        - Para filtrar por el último mes, usa: F_Emision >= DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH)
+        - Ordena los resultados por ventas totales descendentes cuando sea apropiado.
+
+        PREGUNTA DEL USUARIO: {pregunta_usuario}
+
+        SQL:
+        """
+
+        try:
+            response = self.model.generate_content(prompt)
+            consulta_sql = response.text.strip()
+            
+            # Limpieza robusta del código SQL
+            consulta_sql = self._limpiar_sql(consulta_sql)
+            logger.debug(f"Consulta SQL generada: {consulta_sql}")
+            
+            return consulta_sql
+            
+        except Exception as e:
+            logger.error(f"Error generando consulta SQL: {e}")
+            raise
+
+    def analizar_resultados(self, resultados: list) -> str:
+        """
+        Analiza los resultados de BigQuery y genera insights
+        """
+        if not resultados:
+            return "No se obtuvieron resultados para analizar."
+
+        try:
+            resultados_str = str(resultados)
+            
+            prompt_analisis = f"""
+            Aquí están los resultados de una consulta de BigQuery sobre ventas: {resultados_str}
+            
+            Analiza estos datos y proporciona un resumen ejecutivo en español, destacando:
+            1. Los hallazgos principales
+            2. Insights interesantes sobre los datos
+            3. Recomendaciones basadas en los datos (si aplica)
+            
+            Responde como un analista de negocios profesional en 3-4 oraciones.
+            Mantén un lenguaje claro y conciso, pero igual trata de ser descriptivo y detallado. ya que lo mas probable es que el usuario no sea tecnico. si ves la posibilidad, usa ejemplos para entender.
+            """
+
+            response = self.model.generate_content(prompt_analisis)
+            return response.text.strip()
+            
+        except Exception as e:
+            logger.error(f"Error analizando resultados: {e}")
+            return "No se pudo generar el análisis de los resultados."
+
+    def _limpiar_sql(self, sql: str) -> str:
+        """
+        Limpia el SQL removiendo marcadores de código
+        """
+        # Remover ```sql ... ```
+        if sql.startswith("```sql"):
+            sql = sql[6:]
+        if sql.endswith("```"):
+            sql = sql[:-3]
+            
+        # Remover ``` ... ```
+        if sql.startswith("```"):
+            sql = sql[3:]
+        if sql.endswith("```"):
+            sql = sql[:-3]
+            
+        return sql.strip()
